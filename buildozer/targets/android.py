@@ -1,21 +1,23 @@
 '''
-Android target, based on python-for-android project (old toolchain)
+Android target, based on python-for-android project
 '''
-#
-# Android target
-# Thanks for Renpy (again) for its install_sdk.py and plat.py in the PGS4A
-# project!
-#
 
 import sys
 if sys.platform == 'win32':
     raise NotImplementedError('Windows platform not yet working for Android')
 
-ANDROID_API = '19'
-ANDROID_MINAPI = '9'
-ANDROID_SDK_VERSION = '20'
-ANDROID_NDK_VERSION = '9c'
+from platform import uname
+WSL = 'microsoft' in uname()[2].lower()
+
+ANDROID_API = '27'
+ANDROID_MINAPI = '21'
 APACHE_ANT_VERSION = '1.9.4'
+
+# This constant should *not* be updated, it is used only in the case
+# that python-for-android cannot provide a recommendation, which in
+# turn only happens if the python-for-android is old and probably
+# doesn't support any newer NDK.
+DEFAULT_ANDROID_NDK_VERSION = '17c'
 
 import traceback
 import os
@@ -24,34 +26,172 @@ import re
 import ast
 from pipes import quote
 from sys import platform, executable
-from buildozer import BuildozerException
-from buildozer import IS_PY3
+from buildozer import BuildozerException, USE_COLOR
 from buildozer.target import Target
 from os import environ
 from os.path import exists, join, realpath, expanduser, basename, relpath
 from platform import architecture
-from shutil import copyfile
+from shutil import copyfile, rmtree
 from glob import glob
+from time import sleep
 
 from buildozer.libs.version import parse
 from distutils.version import LooseVersion
 
+# buildozer.spec tokens that used to exist but are now ignored
+DEPRECATED_TOKENS = (('app', 'android.sdk'), )
+
+# Default SDK tag to download. This is not a configurable option
+# because it doesn't seem to matter much, it is normally correct to
+# download once then update all the components as buildozer already
+# does.
+DEFAULT_SDK_TAG = '6514223'
+
+DEFAULT_ARCH = 'armeabi-v7a'
+
+MSG_P4A_RECOMMENDED_NDK_ERROR = (
+    "WARNING: Unable to find recommended Android NDK for current "
+    "installation of python-for-android, defaulting to the default "
+    "version r{android_ndk}".format(android_ndk=DEFAULT_ANDROID_NDK_VERSION)
+)
+
 
 class TargetAndroid(Target):
-    targetname = 'android_old'
-    p4a_directory = "python-for-android"
-    p4a_branch = 'old_toolchain'
-    p4a_apk_cmd = "python build.py"
+    targetname = 'android'
+    p4a_directory_name = "python-for-android"
+    p4a_fork = 'kivy'
+    p4a_branch = 'master'
+    p4a_commit = 'HEAD'
+    p4a_apk_cmd = "apk --debug --bootstrap="
+    p4a_recommended_ndk_version = None
+    extra_p4a_args = ''
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._arch = self.buildozer.config.getdefault(
+            'app', 'android.arch', DEFAULT_ARCH)
+        self._build_dir = join(
+            self.buildozer.platform_dir, 'build-{}'.format(self._arch))
+        executable = sys.executable or 'python'
+        self._p4a_cmd = '{} -m pythonforandroid.toolchain '.format(executable)
+        self._p4a_bootstrap = self.buildozer.config.getdefault(
+            'app', 'p4a.bootstrap', 'sdl2')
+        self.p4a_apk_cmd += self._p4a_bootstrap
+        color = 'always' if USE_COLOR else 'never'
+        self.extra_p4a_args = ' --color={} --storage-dir="{}"'.format(
+            color, self._build_dir)
+
+        # minapi should match ndk-api, so can use the same default if
+        # nothing is specified
+        ndk_api = self.buildozer.config.getdefault(
+            'app', 'android.ndk_api', self.android_minapi)
+        self.extra_p4a_args += ' --ndk-api={}'.format(ndk_api)
+
+        hook = self.buildozer.config.getdefault("app", "p4a.hook", None)
+        if hook is not None:
+            self.extra_p4a_args += ' --hook={}'.format(realpath(expanduser(hook)))
+        port = self.buildozer.config.getdefault('app', 'p4a.port', None)
+        if port is not None:
+            self.extra_p4a_args += ' --port={}'.format(port)
+
+        setup_py = self.buildozer.config.getdefault('app', 'p4a.setup_py', False)
+        if setup_py:
+            self.extra_p4a_args += ' --use-setup-py'
+        else:
+            self.extra_p4a_args += ' --ignore-setup-py'
+
+
+        activity_class_name = self.buildozer.config.getdefault(
+            'app', 'android.activity_class_name', 'org.kivy.android.PythonActivity')
+        if activity_class_name != 'org.kivy.android.PythonActivity':
+            self.extra_p4a_args += ' --activity-class-name={}'.format(activity_class_name)
+
+        if self.buildozer.log_level >= 2:
+            self.extra_p4a_args += ' --debug'
+
+        self.warn_on_deprecated_tokens()
+
+    def warn_on_deprecated_tokens(self):
+        for section, token in DEPRECATED_TOKENS:
+            value = self.buildozer.config.getdefault(section, token, None)
+            if value is not None:
+                error = ('WARNING: Config token {} {} is deprecated and ignored, '
+                         'but you set value {}').format(section, token, value)
+                self.buildozer.error(error)
+
+    def _p4a(self, cmd, **kwargs):
+        kwargs.setdefault('cwd', self.p4a_dir)
+        return self.buildozer.cmd(self._p4a_cmd + cmd + self.extra_p4a_args, **kwargs)
 
     @property
-    def android_sdk_version(self):
-        return self.buildozer.config.getdefault('app', 'android.sdk',
-                                                ANDROID_SDK_VERSION)
+    def p4a_dir(self):
+        """The directory where python-for-android is/will be installed."""
+
+        # Default p4a dir
+        p4a_dir = join(self.buildozer.platform_dir, self.p4a_directory_name)
+
+        # Possibly overridden by user setting
+        system_p4a_dir = self.buildozer.config.getdefault('app', 'p4a.source_dir')
+        if system_p4a_dir:
+            p4a_dir = expanduser(system_p4a_dir)
+
+        return p4a_dir
+
+    @property
+    def p4a_recommended_android_ndk(self):
+        """
+        Return the p4a's recommended android's NDK version, depending on the
+        p4a version used for our buildozer build. In case that we don't find
+        it, we will return the buildozer's recommended one, defined by global
+        variable `DEFAULT_ANDROID_NDK_VERSION`.
+        """
+        # make sure to read p4a version only the first time
+        if self.p4a_recommended_ndk_version is not None:
+            return self.p4a_recommended_ndk_version
+
+        # check p4a's recommendation file, and in case that exists find the
+        # recommended android's NDK version, otherwise return buildozer's one
+        ndk_version = DEFAULT_ANDROID_NDK_VERSION
+        rec_file = join(self.p4a_dir, "pythonforandroid", "recommendations.py")
+        if not os.path.isfile(rec_file):
+            self.buildozer.error(MSG_P4A_RECOMMENDED_NDK_ERROR)
+            return ndk_version
+
+        for line in open(rec_file, "r"):
+            if line.startswith("RECOMMENDED_NDK_VERSION ="):
+                ndk_version = line.replace(
+                    "RECOMMENDED_NDK_VERSION =", "")
+                # clean version of unwanted characters
+                for i in {"'", '"', "\n", " "}:
+                    ndk_version = ndk_version.replace(i, "")
+                self.buildozer.info(
+                    "Recommended android's NDK version by p4a is: {}".format(
+                        ndk_version
+                    )
+                )
+                self.p4a_recommended_ndk_version = ndk_version
+                break
+        return ndk_version
+
+    def _sdkmanager(self, *args, **kwargs):
+        """Call the sdkmanager in our Android SDK with the given arguments."""
+        # Use the android-sdk dir as cwd by default
+        android_sdk_dir = self.android_sdk_dir
+        kwargs['cwd'] = kwargs.get('cwd', android_sdk_dir)
+        sdkmanager_path = self.sdkmanager_path
+        sdk_root = f"--sdk_root={android_sdk_dir}"
+        command = f"{sdkmanager_path} {sdk_root} " + ' '.join(args)
+        return_child = kwargs.pop('return_child', False)
+        if return_child:
+            return self.buildozer.cmd_expect(command, **kwargs)
+        else:
+            kwargs['get_stdout'] = kwargs.get('get_stdout', True)
+            return self.buildozer.cmd(command, **kwargs)
 
     @property
     def android_ndk_version(self):
         return self.buildozer.config.getdefault('app', 'android.ndk',
-                                                ANDROID_NDK_VERSION)
+                                                self.p4a_recommended_android_ndk)
 
     @property
     def android_api(self):
@@ -69,10 +209,8 @@ class TargetAndroid(Target):
             'app', 'android.sdk_path', ''))
         if directory:
             return realpath(directory)
-        version = self.buildozer.config.getdefault('app', 'android.sdk',
-                                                   self.android_sdk_version)
         return join(self.buildozer.global_platform_dir,
-                    'android-sdk-{0}'.format(version))
+                    'android-sdk')
 
     @property
     def android_ndk_dir(self):
@@ -96,25 +234,28 @@ class TargetAndroid(Target):
         return join(self.buildozer.global_platform_dir,
                     'apache-ant-{0}'.format(version))
 
+    @property
+    def sdkmanager_path(self):
+        sdkmanager_path = join(
+            self.android_sdk_dir, 'tools', 'bin', 'sdkmanager')
+        if not os.path.isfile(sdkmanager_path):
+            raise BuildozerException(
+                ('sdkmanager path "{}" does not exist, sdkmanager is not'
+                 'installed'.format(sdkmanager_path)))
+        return sdkmanager_path
+
     def check_requirements(self):
         if platform in ('win32', 'cygwin'):
             try:
                 self._set_win32_java_home()
             except:
                 traceback.print_exc()
-            self.android_cmd = join(self.android_sdk_dir, 'tools',
-                                    'android.bat')
             self.adb_cmd = join(self.android_sdk_dir, 'platform-tools',
                                 'adb.exe')
             self.javac_cmd = self._locate_java('javac.exe')
             self.keytool_cmd = self._locate_java('keytool.exe')
-        elif platform in ('darwin', ):
-            self.android_cmd = join(self.android_sdk_dir, 'tools', 'android')
-            self.adb_cmd = join(self.android_sdk_dir, 'platform-tools', 'adb')
-            self.javac_cmd = self._locate_java('javac')
-            self.keytool_cmd = self._locate_java('keytool')
+        # darwin, linux
         else:
-            self.android_cmd = join(self.android_sdk_dir, 'tools', 'android')
             self.adb_cmd = join(self.android_sdk_dir, 'platform-tools', 'adb')
             self.javac_cmd = self._locate_java('javac')
             self.keytool_cmd = self._locate_java('keytool')
@@ -124,10 +265,16 @@ class TargetAndroid(Target):
                                                        break_on_error=False)
             is_debian_like = (returncode_dpkg == 0)
             if is_debian_like and \
-                not self.buildozer.file_exists('/usr/include/zlib.h'):
+                    not self.buildozer.file_exists('/usr/include/zlib.h'):
                 raise BuildozerException(
                     'zlib headers must be installed, '
                     'run: sudo apt-get install zlib1g-dev')
+
+        # Adb arguments:
+        adb_args = self.buildozer.config.getdefault(
+            "app", "android.adb_args", None)
+        if adb_args is not None:
+            self.adb_cmd += ' ' + adb_args
 
         # Need to add internally installed ant to path for external tools
         # like adb to use
@@ -162,15 +309,17 @@ class TargetAndroid(Target):
                         '[app] "android.permission" contain an unknown'
                         ' permission {0}'.format(permission))
 
-        super(TargetAndroid, self).check_configuration_tokens(errors)
+        super().check_configuration_tokens(errors)
 
     def _get_available_permissions(self):
         key = 'android:available_permissions'
         key_sdk = 'android:available_permissions_sdk'
 
+        current_platform_tools = self._android_get_installed_platform_tools_version()
+
         refresh_permissions = False
         sdk = self.buildozer.state.get(key_sdk, None)
-        if not sdk or sdk != self.android_sdk_version:
+        if not sdk or sdk != current_platform_tools:
             refresh_permissions = True
         if key not in self.buildozer.state:
             refresh_permissions = True
@@ -190,7 +339,7 @@ class TargetAndroid(Target):
             available_permissions = [x.attrib['name'] for x in fields]
 
             self.buildozer.state[key] = available_permissions
-            self.buildozer.state[key_sdk] = self.android_sdk_version
+            self.buildozer.state[key_sdk] = current_platform_tools
             return available_permissions
         except:
             return None
@@ -201,13 +350,12 @@ class TargetAndroid(Target):
         import _winreg
         with _winreg.OpenKey(
                 _winreg.HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\JavaSoft\Java Development Kit") as jdk:  #@UndefinedVariable
+                r"SOFTWARE\JavaSoft\Java Development Kit") as jdk:  # @UndefinedVariable
             current_version, _type = _winreg.QueryValueEx(
-                jdk, "CurrentVersion")  #@UndefinedVariable
-            with _winreg.OpenKey(jdk,
-                                 current_version) as cv:  #@UndefinedVariable
+                jdk, "CurrentVersion")  # @UndefinedVariable
+            with _winreg.OpenKey(jdk, current_version) as cv:  # @UndefinedVariable
                 java_home, _type = _winreg.QueryValueEx(
-                    cv, "JavaHome")  #@UndefinedVariable
+                    cv, "JavaHome")  # @UndefinedVariable
             self.buildozer.environ['JAVA_HOME'] = java_home
 
     def _locate_java(self, s):
@@ -225,14 +373,17 @@ class TargetAndroid(Target):
             self.buildozer.info('Apache ANT found at {0}'.format(ant_dir))
             return ant_dir
 
+        if not os.path.exists(ant_dir):
+            os.makedirs(ant_dir)
+
         self.buildozer.info('Android ANT is missing, downloading')
         archive = 'apache-ant-{0}-bin.tar.gz'.format(APACHE_ANT_VERSION)
-        url = 'http://archive.apache.org/dist/ant/binaries/'
+        url = 'https://archive.apache.org/dist/ant/binaries/'
         self.buildozer.download(url,
                                 archive,
-                                cwd=self.buildozer.global_platform_dir)
+                                cwd=ant_dir)
         self.buildozer.file_extract(archive,
-                                    cwd=self.buildozer.global_platform_dir)
+                                    cwd=ant_dir)
         self.buildozer.info('Apache ANT installation done.')
         return ant_dir
 
@@ -244,30 +395,27 @@ class TargetAndroid(Target):
 
         self.buildozer.info('Android SDK is missing, downloading')
         if platform in ('win32', 'cygwin'):
-            archive = 'android-sdk_r{0}-windows.zip'
-            unpacked = 'android-sdk-windows'
+            archive = 'commandlinetools-win-{}_latest.zip'.format(DEFAULT_SDK_TAG)
         elif platform in ('darwin', ):
-            archive = 'android-sdk_r{0}-macosx.zip'
-            unpacked = 'android-sdk-macosx'
+            archive = 'commandlinetools-mac-{}_latest.zip'.format(DEFAULT_SDK_TAG)
         elif platform.startswith('linux'):
-            archive = 'android-sdk_r{0}-linux.tgz'
-            unpacked = 'android-sdk-linux'
+            archive = 'commandlinetools-linux-{}_latest.zip'.format(DEFAULT_SDK_TAG)
         else:
             raise SystemError('Unsupported platform: {0}'.format(platform))
 
-        archive = archive.format(self.android_sdk_version)
-        url = 'http://dl.google.com/android/'
+        if not os.path.exists(sdk_dir):
+            os.makedirs(sdk_dir)
+
+        url = 'https://dl.google.com/android/repository/'
         self.buildozer.download(url,
                                 archive,
-                                cwd=self.buildozer.global_platform_dir)
+                                cwd=sdk_dir)
 
         self.buildozer.info('Unpacking Android SDK')
         self.buildozer.file_extract(archive,
-                                    cwd=self.buildozer.global_platform_dir)
-        self.buildozer.file_rename(unpacked,
-                                   sdk_dir,
-                                   cwd=self.buildozer.global_platform_dir)
-        self.buildozer.info('Android SDK installation done.')
+                                    cwd=sdk_dir)
+
+        self.buildozer.info('Android SDK tools base installation done.')
 
         return sdk_dir
 
@@ -278,36 +426,47 @@ class TargetAndroid(Target):
             return ndk_dir
 
         import re
-        _version = re.search('(.+?)[a-z]', self.android_ndk_version).group(1)
+        _version = int(re.search(r'(\d+)', self.android_ndk_version).group(1))
 
         self.buildozer.info('Android NDK is missing, downloading')
+        # Welcome to the NDK URL hell!
+        # a list of all NDK URLs up to level 14 can be found here:
+        #  https://gist.github.com/roscopecoltran/43861414fbf341adac3b6fa05e7fad08
+        # it seems that from level 11 on the naming schema is consistent
+        # from 10e on the URLs can be looked up at
+        # https://developer.android.com/ndk/downloads/older_releases
+
+        is_darwin = platform == 'darwin'
+        is_linux = platform.startswith('linux')
+
         if platform in ('win32', 'cygwin'):
-            # Checking of 32/64 bits at Windows from: http://stackoverflow.com/a/1405971/798575
+            # Checking of 32/64 bits at Windows from: https://stackoverflow.com/a/1405971/798575
             import struct
             archive = 'android-ndk-r{0}-windows-{1}.zip'
             is_64 = (8 * struct.calcsize("P") == 64)
-
-        elif platform in ('darwin', ):
-            if int(_version) > 9:
-                archive = 'android-ndk-r{0}-darwin-{1}.bin'
+        elif is_darwin or is_linux:
+            _platform = 'linux' if is_linux else 'darwin'
+            if self.android_ndk_version in ['10c', '10d', '10e']:
+                ext = 'bin'
+            elif _version <= 10:
+                ext = 'tar.bz2'
             else:
-                archive = 'android-ndk-r{0}-darwin-{1}.tar.bz2'
-            is_64 = (os.uname()[4] == 'x86_64')
-
-        elif platform.startswith('linux'):
-            if int(_version) > 9:  # if greater than 9, take it as .bin file
-                archive = 'android-ndk-r{0}-linux-{1}.bin'
-            else:
-                archive = 'android-ndk-r{0}-linux-{1}.tar.bz2'
+                ext = 'zip'
+            archive = 'android-ndk-r{0}-' + _platform + '-{1}.' + ext
             is_64 = (os.uname()[4] == 'x86_64')
         else:
-            raise SystemError('Unsupported platform: {0}'.format(platform))
+            raise SystemError('Unsupported platform: {}'.format(platform))
 
         architecture = 'x86_64' if is_64 else 'x86'
         unpacked = 'android-ndk-r{0}'
         archive = archive.format(self.android_ndk_version, architecture)
         unpacked = unpacked.format(self.android_ndk_version)
-        url = 'http://dl.google.com/android/ndk/'
+
+        if _version >= 11:
+            url = 'https://dl.google.com/android/repository/'
+        else:
+            url = 'https://dl.google.com/android/ndk/'
+
         self.buildozer.download(url,
                                 archive,
                                 cwd=self.buildozer.global_platform_dir)
@@ -321,43 +480,77 @@ class TargetAndroid(Target):
         self.buildozer.info('Android NDK installation done.')
         return ndk_dir
 
-    def _android_list_sdk(self, include_all=False):
-        cmd = '{} list sdk -u -e'.format(self.android_cmd)
-        if include_all:
-            cmd += ' -a'
-        available_packages = self.buildozer.cmd(
-            cmd,
-            cwd=self.buildozer.global_platform_dir,
-            get_stdout=True)[0]
+    def _android_list_build_tools_versions(self):
+        available_packages = self._sdkmanager('--list')
 
-        # get only the line like -> id: 5 or "build-tools-19.0.1"
-        # and extract the name part.
-        print(available_packages)
-        return [x.split('"')[1]
-                for x in available_packages.splitlines()
-                if x.startswith('id: ')]
+        lines = available_packages[0].split('\n')
 
-    def _android_update_sdk(self, packages):
-        from pexpect import EOF
-        java_tool_options = environ.get('JAVA_TOOL_OPTIONS', '')
-        child = self.buildozer.cmd_expect(
-            '{} update sdk -u -a -t {}'.format(
-                self.android_cmd,
-                packages,
-                cwd=self.buildozer.global_platform_dir),
-            timeout=None,
-            env={
-                'JAVA_TOOL_OPTIONS': java_tool_options +
-                ' -Dfile.encoding=UTF-8'
-            })
-        while True:
-            index = child.expect([EOF, u'[y/n]: '])
-            if index == 0:
+        build_tools_versions = []
+
+        for line in lines:
+            if not line.strip().startswith('build-tools;'):
+                continue
+            package_name = line.strip().split(' ')[0]
+            assert package_name.count(';') == 1, (
+                'could not parse package "{}"'.format(package_name))
+            version = package_name.split(';')[1]
+
+            build_tools_versions.append(parse(version))
+
+        return build_tools_versions
+
+    def _android_get_installed_platform_tools_version(self):
+        """
+        Crudely parse out the installed platform-tools version
+        """
+
+        platform_tools_dir = os.path.join(
+            self.android_sdk_dir,
+            'platform-tools')
+
+        if not os.path.exists(platform_tools_dir):
+            return None
+
+        data_file = os.path.join(platform_tools_dir, 'source.properties')
+        if not os.path.exists(data_file):
+            return None
+
+        with open(data_file, 'r') as fileh:
+            lines = fileh.readlines()
+
+        for line in lines:
+            if line.startswith('Pkg.Revision='):
                 break
-            child.sendline('y')
+        else:
+            self.buildozer.error('Read {} but found no Pkg.Revision'.format(data_file))
+            # Don't actually exit, in case the build env is
+            # okay. Something else will fault if it's important.
+            return None
 
-    def _build_package_string(self, package_name, version):
-        return '{}-{}'.format(package_name, version)
+        revision = line.split('=')[1].strip()
+
+        return revision
+
+    def _android_update_sdk(self, *sdkmanager_commands):
+        """Update the tools and package-tools if possible"""
+        auto_accept_license = self.buildozer.config.getbooldefault(
+            'app', 'android.accept_sdk_license', False)
+
+        kwargs = {}
+        if auto_accept_license:
+            # `SIGPIPE` is not being reported somehow, but `EPIPE` is.
+            # This leads to a stderr "Broken pipe" message which is harmless,
+            # but doesn't look good on terminal, hence redirecting to /dev/null
+            yes_command = 'yes 2>/dev/null'
+            android_sdk_dir = self.android_sdk_dir
+            sdkmanager_path = self.sdkmanager_path
+            sdk_root = f"--sdk_root={android_sdk_dir}"
+            command = f"{yes_command} | {sdkmanager_path} {sdk_root} --licenses"
+            self.buildozer.cmd(command, cwd=self.android_sdk_dir)
+        else:
+            kwargs['show_output'] = True
+
+        self._sdkmanager(*sdkmanager_commands, **kwargs)
 
     def _read_version_subdir(self, *args):
         versions = []
@@ -400,37 +593,54 @@ class TargetAndroid(Target):
         if self.buildozer.state.get(cache_key, None) == cache_value:
             return True
 
-        # 3 pass installation.
-        if not os.access(self.android_cmd, os.X_OK):
-            self.buildozer.cmd('chmod ug+x {}'.format(self.android_cmd))
+        # 1. update the platform-tools package if needed
 
-        # 1. update the tool and platform-tools if needed
-        packages = self._android_list_sdk()
-        skip_upd = self.buildozer.config.getdefault('app',
-                                                    'android.skip_update', False)
-        if 'tools' in packages or 'platform-tools' in packages:
-            if not skip_upd:
-                self._android_update_sdk('tools,platform-tools')
-            else:
-                self.buildozer.info('Skipping Android SDK update due to spec file setting')
+        skip_upd = self.buildozer.config.getbooldefault(
+            'app', 'android.skip_update', False)
+
+        if not skip_upd:
+            self.buildozer.info('Installing/updating SDK platform tools if necessary')
+
+            # just calling sdkmanager with the items will install them if necessary
+            self._android_update_sdk('platform-tools')
+            self._android_update_sdk('--update')
+        else:
+            self.buildozer.info('Skipping Android SDK update due to spec file setting')
+            self.buildozer.info('Note: this also prevents installing missing '
+                                'SDK components')
 
         # 2. install the latest build tool
-        v_build_tools = self._read_version_subdir(self.android_sdk_dir,
+        self.buildozer.info('Updating SDK build tools if necessary')
+        installed_v_build_tools = self._read_version_subdir(self.android_sdk_dir,
                                                   'build-tools')
-        packages = self._android_list_sdk(include_all=True)
-        ver = self._find_latest_package(packages, 'build-tools-')
-        if ver and ver > v_build_tools and not skip_upd:
-            self._android_update_sdk(self._build_package_string('build-tools', ver))
-        # 2.bis check aidl can be runned
-        self._check_aidl(v_build_tools)
+        available_v_build_tools = self._android_list_build_tools_versions()
+        if not available_v_build_tools:
+            self.buildozer.error('Did not find any build tools available to download')
+
+        latest_v_build_tools = sorted(available_v_build_tools)[-1]
+        if latest_v_build_tools > installed_v_build_tools:
+            if not skip_upd:
+                self._android_update_sdk(
+                    '"build-tools;{}"'.format(latest_v_build_tools))
+                installed_v_build_tools = latest_v_build_tools
+            else:
+                self.buildozer.info(
+                    'Skipping update to build tools {} due to spec setting'.format(
+                        latest_v_build_tools))
+
+        # 2. check aidl can be run
+        self._check_aidl(installed_v_build_tools)
 
         # 3. finally, install the android for the current api
-        android_platform = join(self.android_sdk_dir, 'platforms', 'android-{0}'.format(self.android_api))
+        self.buildozer.info('Downloading platform api target if necessary')
+        android_platform = join(self.android_sdk_dir, 'platforms', 'android-{}'.format(self.android_api))
         if not self.buildozer.file_exists(android_platform):
-            packages = self._android_list_sdk()
-            android_package = 'android-{}'.format(self.android_api)
-            if android_package in packages and not skip_upd:
-                self._android_update_sdk(android_package)
+            if not skip_upd:
+                self._sdkmanager('"platforms;android-{}"'.format(self.android_api))
+            else:
+                self.buildozer.info(
+                    'Skipping install API {} platform tools due to spec setting'.format(
+                        self.android_api))
 
         self.buildozer.info('Android packages installation done.')
 
@@ -454,7 +664,7 @@ class TargetAndroid(Target):
                 self.buildozer.error(
                     'You might have missed to install 32bits libs')
                 self.buildozer.error(
-                    'Check http://buildozer.readthedocs.org/en/latest/installation.html')
+                    'Check https://buildozer.readthedocs.org/en/latest/installation.html')
                 self.buildozer.error('')
             else:
                 self.buildozer.error('')
@@ -480,97 +690,104 @@ class TargetAndroid(Target):
             'ANDROIDNDK': self.android_ndk_dir,
             'ANDROIDAPI': self.android_api,
             'ANDROIDMINAPI': self.android_minapi,
-            'ANDROIDNDKVER': 'r{}'.format(self.android_ndk_version)
         })
 
     def _install_p4a(self):
         cmd = self.buildozer.cmd
-        source = self.buildozer.config.getdefault('app', 'p4a.branch',
-                                                  self.p4a_branch)
-        self.pa_dir = pa_dir = join(self.buildozer.platform_dir,
-                                    self.p4a_directory)
+        p4a_fork = self.buildozer.config.getdefault(
+            'app', 'p4a.fork', self.p4a_fork
+        )
+        p4a_url = self.buildozer.config.getdefault(
+            'app', 'p4a.url', f'https://github.com/{p4a_fork}/python-for-android.git'
+        )
+        p4a_branch = self.buildozer.config.getdefault(
+            'app', 'p4a.branch', self.p4a_branch
+        )
+        p4a_commit = self.buildozer.config.getdefault(
+            'app', 'p4a.commit', self.p4a_commit
+        )
+
+        p4a_dir = self.p4a_dir
         system_p4a_dir = self.buildozer.config.getdefault('app',
                                                           'p4a.source_dir')
         if system_p4a_dir:
-            self.pa_dir = pa_dir = expanduser(system_p4a_dir)
-            if not self.buildozer.file_exists(pa_dir):
+            # Don't install anything, just check that the dir does exist
+            if not self.buildozer.file_exists(p4a_dir):
                 self.buildozer.error(
                     'Path for p4a.source_dir does not exist')
                 self.buildozer.error('')
                 raise BuildozerException()
         else:
-            if not self.buildozer.file_exists(pa_dir):
+            # check that url/branch has not been changed
+            if self.buildozer.file_exists(p4a_dir):
+                cur_url = cmd(
+                    'git config --get remote.origin.url',
+                    get_stdout=True,
+                    cwd=p4a_dir,
+                )[0].strip()
+                cur_branch = cmd(
+                    'git branch -vv', get_stdout=True, cwd=p4a_dir
+                )[0].split()[1]
+                if any([cur_url != p4a_url, cur_branch != p4a_branch]):
+                    self.buildozer.info(
+                        f"Detected old url/branch ({cur_url}/{cur_branch}), deleting..."
+                    )
+                    rmtree(p4a_dir)
+
+            if not self.buildozer.file_exists(p4a_dir):
                 cmd(
-                    ('git clone -b {} --single-branch '
-                     'https://github.com/kivy/python-for-android.git '
-                     '{}').format(source, self.p4a_directory),
-                    cwd=self.buildozer.platform_dir)
+                    (
+                        'git clone -b {p4a_branch} --single-branch '
+                        '{p4a_url} {p4a_dir}'
+                    ).format(
+                        p4a_branch=p4a_branch,
+                        p4a_url=p4a_url,
+                        p4a_dir=self.p4a_directory_name,
+                    ),
+                    cwd=self.buildozer.platform_dir,
+                )
             elif self.platform_update:
-                cmd('git clean -dxf', cwd=pa_dir)
+                cmd('git clean -dxf', cwd=p4a_dir)
                 current_branch = cmd('git rev-parse --abbrev-ref HEAD',
-                                     get_stdout=True, cwd=pa_dir)[0].strip()
-                if current_branch == source:
-                    cmd('git pull', cwd=pa_dir)
+                                     get_stdout=True, cwd=p4a_dir)[0].strip()
+                if current_branch == p4a_branch:
+                    cmd('git pull', cwd=p4a_dir)
                 else:
-                    cmd('git fetch --tags origin {0}:{0}'.format(source),
-                        cwd=pa_dir)
-                    cmd('git checkout {}'.format(source), cwd=pa_dir)
+                    cmd('git fetch --tags origin {0}:{0}'.format(p4a_branch),
+                        cwd=p4a_dir)
+                    cmd('git checkout {}'.format(p4a_branch), cwd=p4a_dir)
+            if p4a_commit != 'HEAD':
+                cmd('git reset --hard {}'.format(p4a_commit), cwd=p4a_dir)
 
         # also install dependencies (currently, only setup.py knows about it)
         # let's extract them.
         try:
-            with open(join(self.pa_dir, "setup.py")) as fd:
+            with open(join(self.p4a_dir, "setup.py")) as fd:
                 setup = fd.read()
-                deps = re.findall("install_reqs = (\[[^\]]*\])", setup, re.DOTALL | re.MULTILINE)[1]
+                deps = re.findall(r"^\s*install_reqs = (\[[^\]]*\])", setup, re.DOTALL | re.MULTILINE)[0]
                 deps = ast.literal_eval(deps)
-        except Exception:
-            deps = []
+        except IOError:
+            self.buildozer.error('Failed to read python-for-android setup.py at {}'.format(
+                join(self.p4a_dir, 'setup.py')))
+            sys.exit(1)
         pip_deps = []
         for dep in deps:
-            pip_deps.append('"{}"'.format(dep))
+            pip_deps.append("'{}'".format(dep))
 
         # in virtualenv or conda env
         options = "--user"
         if "VIRTUAL_ENV" in os.environ or "CONDA_PREFIX" in os.environ:
             options = ""
-        cmd('pip install -q {} {}'.format(options, " ".join(pip_deps)))
-
-    def get_available_packages(self):
-        available_modules = self.buildozer.cmd('./distribute.sh -l',
-                                               cwd=self.pa_dir,
-                                               get_stdout=True)[0]
-        if not available_modules.startswith('Available modules:'):
-            self.buildozer.error('Python-for-android invalid output for -l')
-        return available_modules[19:].splitlines()[0].split()
+        cmd('{} -m pip install -q {} {}'.format(executable, options, " ".join(pip_deps)))
 
     def compile_platform(self):
-        # for android, the compilation depends really on the app requirements.
-        # compile the distribution only if the requirements changed.
-        last_requirements = self.buildozer.state.get('android.requirements',
-                                                     '')
-        app_requirements = self.buildozer.config.getlist('app', 'requirements',
-                                                         '')
-
-        # we need to extract the requirements that python-for-android knows
-        # about
-        available_modules = self.get_available_packages()
-        onlyname = lambda x: x.split('==')[0]
-        android_requirements = [x
-                                for x in app_requirements
-                                if onlyname(x) in available_modules]
-
-        need_compile = 0
-        if last_requirements != android_requirements:
-            need_compile = 1
-
+        app_requirements = self.buildozer.config.getlist(
+            'app', 'requirements', '')
         dist_name = self.buildozer.config.get('app', 'package.name')
-        dist_dir = join(self.pa_dir, 'dist', dist_name)
-        dist_file = join(dist_dir, 'private', 'include', 'python2.7',
-                         'pyconfig.h')
-        if not exists(dist_file):
-            need_compile = 1
+        local_recipes = self.get_local_recipes_dir()
+        requirements = ','.join(app_requirements)
+        options = []
 
-        # len('requirements.source.') == 20, so use name[20:]
         source_dirs = {
             'P4A_{}_DIR'.format(name[20:]): realpath(expanduser(value))
             for name, value in self.buildozer.config.items('app')
@@ -582,32 +799,233 @@ class TargetAndroid(Target):
                 '\n    '.join(['{} = {}'.format(k, v)
                                for k, v in source_dirs.items()])))
 
-        last_source_requirements = self.buildozer.state.get(
-            'android.requirements.source', {})
-        if source_dirs != last_source_requirements:
-            need_compile = 1
+        if self.buildozer.config.getbooldefault('app', 'android.copy_libs', True):
+            options.append("--copy-libs")
+        # support for recipes in a local directory within the project
+        if local_recipes:
+            options.append('--local-recipes')
+            options.append(local_recipes)
+        self._p4a(
+            ("create --dist_name={} --bootstrap={} --requirements={} "
+             "--arch {} {}").format(
+                 dist_name, self._p4a_bootstrap, requirements,
+                 self._arch, " ".join(options)),
+            get_stdout=True)[0]
 
-        if not need_compile:
-            self.buildozer.info('Distribution already compiled, pass.')
-            return
+    def get_available_packages(self):
+        return True
 
-        modules_str = ' '.join(android_requirements)
-        cmd = self.buildozer.cmd
-        self.buildozer.debug('Clean and build python-for-android')
-        self.buildozer.rmdir(dist_dir)  # Delete existing distribution to stop
-        # p4a complaining
-        cmd('./distribute.sh -m "{0}" -d "{1}"'.format(modules_str, dist_name),
-            cwd=self.pa_dir)
-        self.buildozer.debug('Remove temporary build files')
-        self.buildozer.rmdir(join(self.pa_dir, 'build'))
-        self.buildozer.rmdir(join(self.pa_dir, '.packages'))
-        self.buildozer.rmdir(join(self.pa_dir, 'src', 'jni', 'obj', 'local'))
-        self.buildozer.info('Distribution compiled.')
+    def get_dist_dir(self, dist_name, arch):
+        """Find the dist dir with the given name and target arch, if one
+        already exists, otherwise return a new dist_dir name.
+        """
+        expected_dist_name = generate_dist_folder_name(dist_name, arch_names=[arch])
 
-        # ensure we will not compile again
-        self.buildozer.state['android.requirements'] = android_requirements
-        self.buildozer.state['android.requirements.source'] = source_dirs
-        self.buildozer.state.sync()
+        # If the expected dist name does exist, simply use that
+        expected_dist_dir = join(self._build_dir, 'dists', expected_dist_name)
+        if exists(expected_dist_dir):
+            return expected_dist_dir
+
+        # For backwards compatibility, check if a directory without
+        # the arch exists. If so, this is probably the target dist.
+        old_dist_dir = join(self._build_dir, 'dists', dist_name)
+        if exists(old_dist_dir):
+            return old_dist_dir
+
+        # If no directory has been found yet, our dist probably
+        # doesn't exist yet, so use the expected name
+        return expected_dist_dir
+
+    def get_local_recipes_dir(self):
+        local_recipes = self.buildozer.config.getdefault('app', 'p4a.local_recipes')
+        return realpath(expanduser(local_recipes)) if local_recipes else None
+
+    def execute_build_package(self, build_cmd):
+        # wrapper from previous old_toolchain to new toolchain
+        dist_name = self.buildozer.config.get('app', 'package.name')
+        local_recipes = self.get_local_recipes_dir()
+        cmd = [self.p4a_apk_cmd, "--dist_name", dist_name]
+        for args in build_cmd:
+            option, values = args[0], args[1:]
+            if option == "debug":
+                continue
+            elif option == "release":
+                cmd.append("--release")
+                if self.check_p4a_sign_env(True):
+                    cmd.append("--sign")
+                continue
+            if option == "--window":
+                cmd.append("--window")
+            elif option == "--sdk":
+                cmd.append("--android_api")
+                cmd.extend(values)
+            else:
+                cmd.extend(args)
+
+        # support for presplash background color
+        presplash_color = self.buildozer.config.getdefault('app', 'android.presplash_color', None)
+        if presplash_color:
+            cmd.append('--presplash-color')
+            cmd.append("'{}'".format(presplash_color))
+
+        # support for services
+        services = self.buildozer.config.getlist('app', 'services', [])
+        for service in services:
+            cmd.append("--service")
+            cmd.append(service)
+
+        # support for copy-libs
+        if self.buildozer.config.getbooldefault('app', 'android.copy_libs', True):
+            cmd.append("--copy-libs")
+
+        # support for recipes in a local directory within the project
+        if local_recipes:
+            cmd.append('--local-recipes')
+            cmd.append(local_recipes)
+
+        # support for blacklist/whitelist filename
+        whitelist_src = self.buildozer.config.getdefault('app', 'android.whitelist_src', None)
+        blacklist_src = self.buildozer.config.getdefault('app', 'android.blacklist_src', None)
+        if whitelist_src:
+            cmd.append('--whitelist')
+            cmd.append(realpath(expanduser(whitelist_src)))
+        if blacklist_src:
+            cmd.append('--blacklist')
+            cmd.append(realpath(expanduser(blacklist_src)))
+
+        # support for aars
+        aars = self.buildozer.config.getlist('app', 'android.add_aars', [])
+        for aar in aars:
+            cmd.append('--add-aar')
+            cmd.append(realpath(expanduser(aar)))
+
+        # support for uses-lib
+        uses_library = self.buildozer.config.getlist(
+            'app', 'android.uses_library', '')
+        for lib in uses_library:
+            cmd.append('--uses-library={}'.format(lib))
+
+        # support for activity-class-name
+        activity_class_name = self.buildozer.config.getdefault(
+            'app', 'android.activity_class_name', 'org.kivy.android.PythonActivity')
+        if activity_class_name != 'org.kivy.android.PythonActivity':
+            cmd.append('--activity-class-name={}'.format(activity_class_name))
+
+        # support for service-class-name
+        service_class_name = self.buildozer.config.getdefault(
+            'app', 'android.service_class_name', 'org.kivy.android.PythonService')
+        if service_class_name != 'org.kivy.android.PythonService':
+            cmd.append('--service-class-name={}'.format(service_class_name))
+
+        # support for extra-manifest-xml
+        extra_manifest_xml = self.buildozer.config.getdefault(
+            'app', 'android.extra_manifest_xml', '')
+        if extra_manifest_xml:
+            cmd.append('--extra-manifest-xml="{}"'.format(open(extra_manifest_xml, 'rt').read()))
+
+        # support for extra-manifest-application-arguments
+        extra_manifest_application_arguments = self.buildozer.config.getdefault(
+            'app', 'android.extra_manifest_application_arguments', '')
+        if extra_manifest_application_arguments:
+            args_body = open(extra_manifest_application_arguments, 'rt').read().replace('"', '\\"').replace('\n', ' ').replace('\t', ' ')
+            cmd.append('--extra-manifest-application-arguments="{}"'.format(args_body))
+
+        # support for gradle dependencies
+        gradle_dependencies = self.buildozer.config.getlist('app', 'android.gradle_dependencies', [])
+        for gradle_dependency in gradle_dependencies:
+            cmd.append('--depend')
+            cmd.append(gradle_dependency)
+
+        # support for manifestPlaceholders
+        manifest_placeholders = self.buildozer.config.getdefault('app', 'android.manifest_placeholders', None)
+        if manifest_placeholders:
+            cmd.append('--manifest-placeholders')
+            cmd.append("{}".format(manifest_placeholders))
+
+        # support disabling of compilation
+        compile_py = self.buildozer.config.getdefault('app', 'android.no-compile-pyo', None)
+        if compile_py:
+            cmd.append('--no-compile-pyo')
+
+        cmd.append('--arch')
+        cmd.append(self._arch)
+
+        cmd = " ".join(cmd)
+        self._p4a(cmd)
+
+    def get_release_mode(self):
+        if self.check_p4a_sign_env():
+            return "release"
+        return "release-unsigned"
+
+    def check_p4a_sign_env(self, error=False):
+        keys = ["KEYALIAS", "KEYSTORE_PASSWD", "KEYSTORE", "KEYALIAS_PASSWD"]
+        check = True
+        for key in keys:
+            key = "P4A_RELEASE_{}".format(key)
+            if key not in os.environ:
+                if error:
+                    self.buildozer.error(
+                        ("Asking for release but {} is missing"
+                         "--sign will not be passed").format(key))
+                check = False
+        return check
+
+    def cmd_run(self, *args):
+        entrypoint = self.buildozer.config.getdefault(
+            'app', 'android.entrypoint')
+        if not entrypoint:
+            self.buildozer.config.set('app', 'android.entrypoint', 'org.kivy.android.PythonActivity')
+
+        super().cmd_run(*args)
+
+        entrypoint = self.buildozer.config.getdefault(
+            'app', 'android.entrypoint', 'org.kivy.android.PythonActivity')
+
+        package = self._get_package()
+
+        # push on the device
+        for serial in self.serials:
+            self.buildozer.environ['ANDROID_SERIAL'] = serial
+            self.buildozer.info('Run on {}'.format(serial))
+            self.buildozer.cmd(
+                '{adb} shell am start -n {package}/{entry} -a {entry}'.format(
+                    adb=self.adb_cmd,
+                    package=package,
+                    entry=entrypoint),
+                cwd=self.buildozer.global_platform_dir)
+        self.buildozer.environ.pop('ANDROID_SERIAL', None)
+
+        while True:
+            if self._get_pid():
+                break
+            sleep(.1)
+            self.buildozer.info('Waiting for application to start.')
+
+        self.buildozer.info('Application started.')
+
+    def cmd_p4a(self, *args):
+        '''
+        Run p4a commands. Args must come after --, or
+        use --alias to make an alias
+        '''
+        self.check_requirements()
+        self.install_platform()
+        args = args[0]
+        if args and args[0] == '--alias':
+            print('To set up p4a in this shell session, execute:')
+            print('    alias p4a=$(buildozer {} p4a --alias 2>&1 >/dev/null)'
+                  .format(self.targetname))
+            sys.stderr.write('PYTHONPATH={} {}\n'.format(self.p4a_dir, self._p4a_cmd))
+        else:
+            self._p4a(' '.join(args) if args else '')
+
+    def cmd_clean(self, *args):
+        '''
+        Clean the build and distribution
+        '''
+        self._p4a("clean_builds")
+        self._p4a("clean_dists")
 
     def _get_package(self):
         config = self.buildozer.config
@@ -625,39 +1043,27 @@ class TargetAndroid(Target):
             for wl in p4a_whitelist:
                 fd.write(wl + '\n')
 
-    def get_dist_dir(self, dist_name):
-        return join(self.pa_dir, 'dist', dist_name)
-
-    @property
-    def dist_dir(self):
-        dist_name = self.buildozer.config.get('app', 'package.name')
-        return self.get_dist_dir(dist_name)
-
-    def execute_build_package(self, build_cmd):
-        dist_name = self.buildozer.config.get('app', 'package.name')
-        cmd = [self.p4a_apk_cmd]
-        for args in build_cmd:
-            cmd.append(" ".join(args))
-        cmd = " ".join(cmd)
-        self.buildozer.cmd(cmd, cwd=self.get_dist_dir(dist_name))
-
     def build_package(self):
         dist_name = self.buildozer.config.get('app', 'package.name')
-        dist_dir = self.get_dist_dir(dist_name)
+        arch = self.buildozer.config.getdefault('app', 'android.arch', DEFAULT_ARCH)
+        dist_dir = self.get_dist_dir(dist_name, arch)
         config = self.buildozer.config
         package = self._get_package()
         version = self.buildozer.get_version()
 
         # add extra libs/armeabi files in dist/default/libs/armeabi
-        # (same for armeabi-v7a, x86, mips)
+        # (same for armeabi-v7a, arm64-v8a, x86, mips)
         for config_key, lib_dir in (
-            ('android.add_libs_armeabi', 'armeabi'),
-            ('android.add_libs_armeabi_v7a', 'armeabi-v7a'),
-            ('android.add_libs_x86', 'x86'),
-            ('android.add_libs_mips', 'mips')):
+                ('android.add_libs_armeabi', 'armeabi'),
+                ('android.add_libs_armeabi_v7a', 'armeabi-v7a'),
+                ('android.add_libs_arm64_v8a', 'arm64-v8a'),
+                ('android.add_libs_x86', 'x86'),
+                ('android.add_libs_mips', 'mips')):
 
             patterns = config.getlist('app', config_key, [])
             if not patterns:
+                continue
+            if self._arch != lib_dir:
                 continue
 
             self.buildozer.debug('Search and copy libs for {}'.format(lib_dir))
@@ -683,10 +1089,10 @@ class TargetAndroid(Target):
             ("--name", quote(config.get('app', 'title'))),
             ("--version", version),
             ("--package", package),
-            ("--sdk", config.getdefault('app', 'android.api',
-                                        self.android_api)),
             ("--minsdk", config.getdefault('app', 'android.minapi',
                                            self.android_minapi)),
+            ("--ndk-api", config.getdefault('app', 'android.minapi',
+                                            self.android_minapi)),
         ]
         is_private_storage = config.getbooldefault(
             'app', 'android.private_storage', True)
@@ -703,6 +1109,34 @@ class TargetAndroid(Target):
             permission[-1] = permission[-1].upper()
             permission = '.'.join(permission)
             build_cmd += [("--permission", permission)]
+
+        # add features
+        features = config.getlist('app', 'android.features', [])
+        for feature in features:
+            build_cmd += [("--feature", feature)]
+
+        # android.entrypoint
+        entrypoint = config.getdefault('app', 'android.entrypoint', 'org.kivy.android.PythonActivity')
+        build_cmd += [('--android-entrypoint', entrypoint)]
+
+        # android.apptheme
+        apptheme = config.getdefault('app', 'android.apptheme', '@android:style/Theme.NoTitleBar')
+        build_cmd += [('--android-apptheme', apptheme)]
+
+        # android.compile_options
+        compile_options = config.getlist('app', 'android.add_compile_options', [])
+        for option in compile_options:
+            build_cmd += [('--add-compile-option', option)]
+
+        # android.add_gradle_repositories
+        repos = config.getlist('app', 'android.add_gradle_repositories', [])
+        for repo in repos:
+            build_cmd += [('--add-gradle-repository', repo)]
+
+        # android packaging options
+        pkgoptions = config.getlist('app', 'android.add_packaging_options', [])
+        for pkgoption in pkgoptions:
+            build_cmd += [('--add-packaging-option', pkgoption)]
 
         # meta-data
         meta_datas = config.getlistvalues('app', 'android.meta_data', [])
@@ -727,17 +1161,27 @@ class TargetAndroid(Target):
         add_activities = config.getlist('app', 'android.add_activities', [])
         for activity in add_activities:
             build_cmd += [("--add-activity", activity)]
-        
-        # add presplash
-        presplash = config.getdefault('app', 'presplash.filename', '')
+
+        # add presplash, lottie animation or static
+        presplash = config.getdefault('app', 'android.presplash_lottie', '')
         if presplash:
-            build_cmd += [("--presplash", join(self.buildozer.root_dir,
-                                               presplash))]
+            build_cmd += [("--presplash-lottie", join(self.buildozer.root_dir,
+                                                      presplash))]
+        else:
+            presplash = config.getdefault('app', 'presplash.filename', '')
+            if presplash:
+                build_cmd += [("--presplash", join(self.buildozer.root_dir,
+                                                   presplash))]
 
         # add icon
         icon = config.getdefault('app', 'icon.filename', '')
         if icon:
             build_cmd += [("--icon", join(self.buildozer.root_dir, icon))]
+        icon_fg = config.getdefault('app', 'icon.adaptive_foreground.filename', '')
+        icon_bg = config.getdefault('app', 'icon.adaptive_background.filename', '')
+        if icon_fg and icon_bg:
+            build_cmd += [("--icon-fg", join(self.buildozer.root_dir, icon_fg))]
+            build_cmd += [("--icon-bg", join(self.buildozer.root_dir, icon_bg))]
 
         # OUYA Console support
         ouya_category = config.getdefault('app', 'android.ouya.category',
@@ -754,21 +1198,29 @@ class TargetAndroid(Target):
             build_cmd += [("--ouya-icon", join(self.buildozer.root_dir,
                                                ouya_icon))]
 
-        # add orientation
-        orientation = config.getdefault('app', 'orientation', 'landscape')
-        if orientation == 'all':
-            orientation = 'sensor'
-        build_cmd += [("--orientation", orientation)]
+        if config.getdefault('app', 'p4a.bootstrap', 'sdl2') != 'service_only':
+            # add orientation
+            orientation = config.getdefault('app', 'orientation', 'landscape')
+            if orientation == 'all':
+                orientation = 'sensor'
+            build_cmd += [("--orientation", orientation)]
 
-        # fullscreen ?
-        fullscreen = config.getbooldefault('app', 'fullscreen', True)
-        if not fullscreen:
-            build_cmd += [("--window", )]
+            # fullscreen ?
+            fullscreen = config.getbooldefault('app', 'fullscreen', True)
+            if not fullscreen:
+                build_cmd += [("--window", )]
 
         # wakelock ?
         wakelock = config.getbooldefault('app', 'android.wakelock', False)
         if wakelock:
             build_cmd += [("--wakelock", )]
+
+        # AndroidX ?
+        enable_androidx = config.getbooldefault('app',
+                                                'android.enable_androidx',
+                                                False)
+        if enable_androidx:
+            build_cmd += [("--enable-androidx", )]
 
         # intent filters
         intent_filters = config.getdefault(
@@ -782,6 +1234,22 @@ class TargetAndroid(Target):
             'app', 'android.manifest.launch_mode', '')
         if launch_mode:
             build_cmd += [("--activity-launch-mode", launch_mode)]
+
+        # numeric version
+        numeric_version = config.getdefault('app', 'android.numeric_version')
+        if numeric_version:
+            build_cmd += [("--numeric-version", numeric_version)]
+
+        # android.allow_backup
+        allow_backup = config.getbooldefault('app', 'android.allow_backup', True)
+        if not allow_backup:
+            build_cmd += [('--allow-backup', 'false')]
+
+        # android.backup_rules
+        backup_rules = config.getdefault('app', 'android.backup_rules', '')
+        if backup_rules:
+            build_cmd += [("--backup-rules", join(self.buildozer.root_dir,
+                                                  backup_rules))]
 
         # build only in debug right now.
         packagetype = config.get('app', 'package.type')
@@ -810,6 +1278,7 @@ class TargetAndroid(Target):
         gradle_files = ["build.gradle", "gradle", "gradlew"]
         is_gradle_build = build_tools_version >= "25.0" and any(
             (exists(join(dist_dir, x)) for x in gradle_files))
+        packagename = config.get('app', 'package.name')
 
         if is_gradle_build:
             # on gradle build, the apk use the package name, and have no version
@@ -821,7 +1290,6 @@ class TargetAndroid(Target):
                            ('' if packagetype == 'library' else mode_sign))
             apk_dest = u'{packagename}-{version}-{mode}.{extension}'.format(
                 packagename=packagename, mode=mode, version=version, extension=pkgsuffix)
-
         else:
             # on ant, the apk use the title, and have version
             bl = u'\'" ,'
@@ -834,7 +1302,10 @@ class TargetAndroid(Target):
                 version=version,
                 mode=mode)
             apk_dir = join(dist_dir, "bin")
-            apk_dest = apk
+
+        apk_dest = u'{packagename}-{version}-{arch}-{mode}.apk'.format(
+            packagename=packagename, mode=mode, version=version,
+            arch=self._arch)
 
         # copy to our place
         copyfile(join(apk_dir, apk), join(self.buildozer.bin_dir, apk_dest))
@@ -844,9 +1315,6 @@ class TargetAndroid(Target):
             u'APK {0} available in the bin directory'.format(apk_dest))
         self.buildozer.state['android:latestapk'] = apk_dest
         self.buildozer.state['android:latestmode'] = self.build_mode
-
-    def get_release_mode(self):
-        return "release-unsigned"
 
     def _update_libraries_references(self, dist_dir):
         # ensure the project.properties exist
@@ -870,8 +1338,8 @@ class TargetAndroid(Target):
         # convert our references to relative path
         app_references = self.buildozer.config.getlist(
             'app', 'android.library_references', [])
-        source_dir = realpath(self.buildozer.config.getdefault(
-            'app', 'source.dir', '.'))
+        source_dir = realpath(expanduser(self.buildozer.config.getdefault(
+            'app', 'source.dir', '.')))
         for cref in app_references:
             # get the full path of the current reference
             ref = realpath(join(source_dir, cref))
@@ -879,9 +1347,9 @@ class TargetAndroid(Target):
                 self.buildozer.error(
                     'Invalid library reference (path not found): {}'.format(
                         cref))
-                exit(1)
+                sys.exit(1)
             # get a relative path from the project file
-            ref = relpath(ref, realpath(dist_dir))
+            ref = relpath(ref, realpath(expanduser(dist_dir)))
             # ensure the reference exists
             references.append(ref)
 
@@ -950,10 +1418,10 @@ class TargetAndroid(Target):
         serial = environ.get('ANDROID_SERIAL')
         if serial:
             return serial.split(',')
-        l = self.buildozer.cmd('{} devices'.format(self.adb_cmd),
+        lines = self.buildozer.cmd('{} devices'.format(self.adb_cmd),
                                get_stdout=True)[0].splitlines()
         serials = []
-        for serial in l:
+        for serial in lines:
             if not serial:
                 continue
             if serial.startswith('*') or serial.startswith('List '):
@@ -980,7 +1448,7 @@ class TargetAndroid(Target):
             self.buildozer.cmd(' '.join([self.adb_cmd] + args))
 
     def cmd_deploy(self, *args):
-        super(TargetAndroid, self).cmd_deploy(*args)
+        super().cmd_deploy(*args)
         state = self.buildozer.state
         if 'android:latestapk' not in state:
             self.buildozer.error('No APK built yet. Run "debug" first.')
@@ -1006,26 +1474,17 @@ class TargetAndroid(Target):
 
         self.buildozer.info('Application pushed.')
 
-    def cmd_run(self, *args):
-        super(TargetAndroid, self).cmd_run(*args)
-
-        entrypoint = self.buildozer.config.getdefault(
-            'app', 'android.entrypoint', 'org.renpy.android.PythonActivity')
-        package = self._get_package()
-
-        # push on the device
-        for serial in self.serials:
-            self.buildozer.environ['ANDROID_SERIAL'] = serial
-            self.buildozer.info('Run on {}'.format(serial))
-            self.buildozer.cmd(
-                '{adb} shell am start -n {package}/{entry} -a {entry}'.format(
-                    adb=self.adb_cmd,
-                    package=package,
-                    entry=entrypoint),
-                cwd=self.buildozer.global_platform_dir)
-        self.buildozer.environ.pop('ANDROID_SERIAL', None)
-
-        self.buildozer.info('Application started.')
+    def _get_pid(self):
+        pid, *_ = self.buildozer.cmd(
+            f'{self.adb_cmd} shell pidof {self._get_package()}',
+            get_stdout=True,
+            show_output=False,
+            break_on_error=False,
+            quiet=True,
+        )
+        if pid:
+            return pid.strip()
+        return False
 
     def cmd_logcat(self, *args):
         '''Show the log from the device
@@ -1038,12 +1497,51 @@ class TargetAndroid(Target):
             "app", "android.logcat_filters", "", section_sep=":", split_char=" ")
         filters = " ".join(filters)
         self.buildozer.environ['ANDROID_SERIAL'] = serial[0]
-        self.buildozer.cmd('{adb} logcat {filters}'.format(adb=self.adb_cmd,
-                                                           filters=filters),
-                           cwd=self.buildozer.global_platform_dir,
-                           show_output=True)
+        extra_args = []
+        pid = None
+        if self.buildozer.config.getdefault('app', 'android.logcat_pid_only'):
+            pid = self._get_pid()
+            if pid:
+                extra_args.extend(('--pid', pid))
+
+        self.buildozer.cmd(
+            f"{self.adb_cmd} logcat {filters} {' '.join(extra_args)}",
+            cwd=self.buildozer.global_platform_dir,
+            show_output=True,
+            run_condition=self._get_pid if pid else None,
+            break_on_error=False,
+        )
+
+        self.buildozer.info(f"{self._get_package()} terminated")
+
         self.buildozer.environ.pop('ANDROID_SERIAL', None)
 
 
 def get_target(buildozer):
+    buildozer.targetname = "android"
     return TargetAndroid(buildozer)
+
+
+def generate_dist_folder_name(base_dist_name, arch_names=None):
+    """Generate the distribution folder name to use, based on a
+    combination of the input arguments.
+
+    WARNING: This function is copied from python-for-android. It would
+    be preferable to have a proper interface, either importing the p4a
+    code or having a p4a dist dir query option.
+
+    Parameters
+    ----------
+    base_dist_name : str
+        The core distribution identifier string
+    arch_names : list of str
+        The architecture compile targets
+
+    """
+    if arch_names is None:
+        arch_names = ["no_arch_specified"]
+
+    return '{}__{}'.format(
+        base_dist_name,
+        '_'.join(arch_names)
+    )

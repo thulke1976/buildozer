@@ -8,7 +8,7 @@ Init and build for Android
 
 #. Buildozer will try to guess the version of your application, by searching a
    line like `__version__ = "1.0.3"` in your `main.py`. Ensure you have one at
-   the start of your application. It is not mandatory but heavilly advised.
+   the start of your application. It is not mandatory but heavily advised.
 
 #. Create a `buildozer.spec` file, with::
 
@@ -26,7 +26,7 @@ Init and build for Android
    The first build will be slow, as it will download the Android SDK, NDK, and
    others tools needed for the compilation.
    Don't worry, thoses files will be saved in a global directory and will be
-   shared accross the different project you'll manage with Buildozer.
+   shared across the different project you'll manage with Buildozer.
 
 #. At the end, you should have an APK file in the `bin/` directory.
 
@@ -59,6 +59,40 @@ without any arguments::
 To save the logcat output into a file named `my_log.txt` (the file will appear in your current directory)::
 
     buildozer -v android debug deploy run logcat > my_log.txt
+    
+To see your running application's print() messages and python's error messages, use:
+
+::
+
+    buildozer -v android deploy run logcat | grep python
+
+Run my application from Windows 10
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Plug your Android device on a USB port.
+
+- Open Windows PowerShell, go into the folder where you installed the Windows version of ADB, and activate the ADB daemon. When the daemon is started you must see a number besides the word "device" meaning your device was correctly detected. In case of trouble, try another USB port or USB cable.
+
+::
+
+    cd C:\platform-tools\
+    .\adb.exe devices
+
+- Open the Linux distribution you installed on Windows Subsystem for Linux (WSL) and proceed with the deploy commands:
+
+::
+
+    buildozer -v android deploy run
+    
+It is important to notice that Windows ADB and Buildozer installed ADB must be the same version. To check the versions, open PowerShell and type:
+
+::
+
+    cd C:\platform-tools\
+    .\adb.exe version
+    wsl
+    cd ~/.buildozer/android/platform/android-sdk/platform-tools/
+    ./adb version
 
 Install on non-connected devices
 --------------------------------
