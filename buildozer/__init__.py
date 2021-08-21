@@ -334,7 +334,7 @@ class Buildozer:
 
         if process.returncode != 0 and break_on_error:
             self.error('Command failed: {0}'.format(command))
-            self.log_env(self.ERROR, kwargs['env'])
+            #self.log_env(self.ERROR, kwargs['env'])
             self.error('')
             self.error('Buildozer failed to execute the last command')
             if self.log_level <= self.INFO:
