@@ -1280,10 +1280,10 @@ class TargetAndroid(Target):
             (exists(join(dist_dir, x)) for x in gradle_files))
         packagename = config.get('app', 'package.name')
 
+        pkgsuffix = 'aar' if packagetype == 'library' else 'apk'        
         if is_gradle_build:
             # on gradle build, the apk use the package name, and have no version
             packagename = config.get('app', 'package.name')
-            pkgsuffix = 'aar' if packagetype == 'library' else 'apk'
             apk = u'{packagename}-{mode}.{extension}'.format(
                 packagename=packagename, mode=mode, extension=pkgsuffix)
             apk_dir = join(dist_dir, "build", "outputs", pkgsuffix,
@@ -1303,8 +1303,8 @@ class TargetAndroid(Target):
                 mode=mode)
             apk_dir = join(dist_dir, "bin")
 
-        apk_dest = u'{packagename}-{version}-{arch}-{mode}.apk'.format(
-            packagename=packagename, mode=mode, version=version,
+        apk_dest = u'{packagename}-{version}-{arch}-{mode}.{extension}'.format(
+            packagename=packagename, mode=mode, version=version, extension=pkgsuffix,
             arch=self._arch)
 
         # copy to our place
